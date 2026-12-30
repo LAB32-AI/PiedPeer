@@ -1,0 +1,460 @@
+// Wire messages for all node-to-node protocols.
+// Every message is sent varint-length-delimited on a libp2p stream.
+// Protocol IDs are listed in docs/PROTOCOL.md.
+syntax = "proto3";
+
+package piedpeer.v1;
+
+option go_package = "github.com/LAB32-AI/PiedPeer/internal/proto;pb";
+
+// ---------- groups ----------
+
+message Member {
+  string peer_id = 1;
+  string name = 2;
+  repeated string addrs = 3; // last known multiaddrs, a hint only
+  // The roster version that added this member (ADR 0010). 0: before the
+  // owner's node wrote this down (Roster.changes_from).
+  uint64 since = 4;
+  // 8 random bytes the owner chose when it added this member. The member's
+  // place among the others (group.Links, ADR 0008) is a hash of them, the
+  // group ID and the peer ID, so nobody chooses a place by making keys.
+  // Empty in entries written before this field existed: such a member's
+  // place is the hash of the two IDs alone.
+  bytes place = 5;
+}
+
+// Roster is the full member list of a group. Only the owner signs it.
+message Roster {
+  string group_id = 1; // "<owner peer ID>.<16 hex>", or the owner's peer ID alone (old groups)
+  string name = 2;
+  uint64 version = 3; // strictly increasing
+  repeated Member members = 4; // includes the owner
+  int64 issued_unix = 5;
+  // Relays the whole group uses to reach members behind NATs: multiaddrs
+  // ending in /p2p/<relay id>. Chosen by the owner.
+  repeated string relays = 6;
+  // When the owner created this group, on the owner's clock. A group is
+  // named by its owner's ID, so this tells a group from an earlier one of
+  // the same owner. Zero in rosters made before the field existed.
+  int64 created_unix_ms = 7;
+  // Set in the last roster of a group: its owner closed it. Such a roster
+  // has the highest version there is and names only the owner. A member
+  // that receives it drops the group.
+  bool closed = 8;
+  // For roster deltas (ADR 0010). From version changes_from on, every
+  // member that was added says so in Member.since, and last_removal is
+  // the version of the latest roster that took a member out (0: none).
+  // With these any member that holds this roster can tell a member that
+  // holds an older one what was added since. 0 in rosters of owners that
+  // do not write them.
+  uint64 changes_from = 9;
+  uint64 last_removal = 10;
+}
+
+message SignedRoster {
+  bytes roster = 1; // serialized Roster
+  bytes signature = 2; // owner's Ed25519 signature over domain || roster
+  // The same membership without names and addresses, signed separately, to
+  // show to relays. Made by the owner with every roster.
+  SignedMemberList member_list = 3;
+}
+
+// MemberList is what a relay that serves only certain groups gets to see:
+// who is in the group, and nothing else about them.
+message MemberList {
+  string group_id = 1;
+  uint64 version = 2; // equals the roster version
+  repeated string member_ids = 3;
+  int64 issued_unix = 4;
+  // After this time (the owner's clock) a relay no longer takes or keeps
+  // the list. The owner signs a fresh one of the same version in time.
+  int64 expires_unix = 5;
+}
+
+message SignedMemberList {
+  bytes list = 1; // serialized MemberList
+  bytes signature = 2; // owner's signature over domain || list
+}
+
+// Invite is created and signed by the group owner. The whole token is a
+// bearer secret until it is used up or expires.
+message Invite {
+  string group_id = 1;
+  bytes invite_id = 2; // 16 random bytes
+  int64 expires_unix = 3;
+  uint32 max_uses = 4;
+  repeated string owner_addrs = 5;
+  string group_name = 6;
+  repeated string relays = 7; // the group's relays, so a joiner behind a NAT can reach the owner
+}
+
+message SignedInvite {
+  bytes invite = 1; // serialized Invite
+  bytes signature = 2;
+}
+
+message JoinRequest {
+  SignedInvite invite = 1;
+  string name = 2;
+}
+
+message JoinResponse {
+  bool ok = 1;
+  string error = 2;
+  SignedRoster roster = 3;
+}
+
+// RosterSync is sent by both sides of a roster stream.
+// ---------- relay access ----------
+
+// RelayAuthRequest proves group membership to a relay that serves only
+// certain groups. The relay checks the owner's signature and that the
+// sender (identified by the connection) is in the list. Names and addresses
+// of members are not sent.
+message RelayAuthRequest {
+  reserved 1;
+  SignedMemberList member_list = 2;
+}
+
+message RelayAuthResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+// RelayState is the file a "groups" relay keeps between runs.
+message RelayState {
+  repeated SignedMemberList lists = 1;
+  // The highest list version seen of each group, kept longer than the
+  // list itself. Files written before this field existed have none.
+  repeated RelayFloor floors = 2;
+}
+
+// RelayFloor: a relay takes no member list of this group below this
+// version until the time given.
+message RelayFloor {
+  string group_id = 1;
+  uint64 version = 2;
+  int64 until_unix = 3;
+}
+
+// Two members bring each other's roster of one group up to date. A roster
+// of a large group is hundreds of kilobytes, so the usual exchange carries
+// no roster: the sender names the group and the version it holds, and the
+// answer is the newer roster (the sender was behind), or the version the
+// other side holds (lower: the sender then sends its roster; equal: done).
+message RosterSync {
+  SignedRoster roster = 1; // may be empty
+  string group_id = 2; // set when no roster is sent
+  uint64 version = 3; // the version the sender holds of that group
+  int64 list_expires = 4; // when its list for relays expires; a later one of the same version is newer
+  // The sender can put a roster together from the one it holds and a
+  // RosterDelta (ADR 0010). Set together with group_id and version.
+  bool delta_ok = 5;
+  // In place of roster, for a member that said delta_ok: the change from
+  // the version it holds.
+  RosterDelta delta = 6;
+  // In the answer to a delta: it did not give a roster with a valid
+  // signature here. The sender then sends the whole roster.
+  bool need_full = 7;
+}
+
+// RosterDelta is what a member needs to make the owner's newer roster out
+// of the roster it holds. The result is checked like a roster that arrived
+// whole: the owner's signature is over the roster's exact bytes, so a
+// delta that is wrong or made up yields bytes the signature does not fit.
+message RosterDelta {
+  uint64 from_version = 1; // the version the receiver said it holds
+  // The bytes of the new serialized Roster before its first member and
+  // after its last one (name, version, relays and so on).
+  bytes head = 2;
+  bytes tail = 3;
+  // Members of the receiver's roster that are not in the new one.
+  repeated string removed = 4;
+  // The serialized Member entries that the receiver lacks, in the new
+  // roster's order. They follow the members the receiver keeps. Entries
+  // the receiver has already are skipped.
+  repeated bytes added = 5;
+  bytes signature = 6; // the owner's signature of the new roster
+  // The list for relays: its bytes before and after the member IDs, and
+  // its signature. The IDs are those of the new roster, in its order.
+  bytes list_head = 7;
+  bytes list_tail = 8;
+  bytes list_signature = 9;
+}
+
+// ---------- capabilities ----------
+
+message ModelInfo {
+  string model_id = 1;
+  repeated string names = 2; // aliases; unverified claims
+  bool serving = 3; // an engine has it loaded now
+  bool seeding = 4; // complete files are available for download
+  uint32 context = 5;
+  string architecture = 6;
+  string quantization = 7;
+  uint64 total_size = 8;
+  // The node is still downloading this model and hands out the pieces it
+  // already holds and has verified.
+  bool partial = 9;
+}
+
+// Every request between members names the group it is made in. The serving
+// node checks that the requester is in that group and applies that group's
+// sharing, limits and pause.
+message CapsRequest {
+  string group_id = 1;
+  // Also say what was heard about other members (CapsResponse.known).
+  bool known = 2;
+  // The asker looks for these models (IDs or names, at most 4): name in
+  // CapsResponse.known up to 16 members heard to have one of them.
+  repeated string want = 3;
+  // With known: the asker still holds what this member told it before.
+  // The answer then names only members about whom something changed since,
+  // and those whose entry would grow too old at the asker otherwise. A
+  // node sets it from its second question to a link on; a node that does
+  // not know the field gets the full answer every time.
+  bool again = 4;
+}
+
+// CapsResponse is an unverified claim by the peer.
+message CapsResponse {
+  repeated ModelInfo models = 1;
+  string engine = 2;
+  string engine_version = 3;
+  uint32 free_slots = 4; // slots a remote peer could take right now
+  uint32 queue_len = 5;
+  bool paused = 6;
+  double tokens_per_second = 7; // measured, 0 if unknown
+  repeated string features = 8; // streaming, logprobs, embeddings, ...
+  string node_version = 9;
+  // What the node has heard other members of the group offer. In a large
+  // group a node is connected to a few members only; this is how it finds
+  // the others that have a model. Every entry is hearsay: the receiver
+  // asks the named member itself before it relies on anything here.
+  repeated KnownPeer known = 10;
+}
+
+message KnownPeer {
+  string peer_id = 1;
+  repeated ModelInfo models = 2;
+  uint32 free_slots = 3;
+  uint32 age_seconds = 4; // how long ago the sender learned this
+  uint32 hops = 5; // 0: the sender asked that member itself
+}
+
+// ---------- inference ----------
+
+enum Endpoint {
+  ENDPOINT_UNSPECIFIED = 0;
+  CHAT_COMPLETIONS = 1;
+  COMPLETIONS = 2;
+  EMBEDDINGS = 3;
+}
+
+message InferRequest {
+  string model_id = 1;
+  Endpoint endpoint = 2;
+  bytes body = 3; // the OpenAI-style JSON request body
+  string group_id = 4;
+  // If every slot is in use, wait for one for up to this many
+  // milliseconds before answering BUSY. The serving node bounds the time
+  // and how many requests wait (limits.queue_wait_seconds,
+  // limits.queue_length); 0, or a node that does not know the field:
+  // BUSY at once. A node asks with it only after every member that
+  // serves the model answered BUSY without it.
+  uint32 wait_ms = 5;
+}
+
+enum ErrorCode {
+  ERROR_UNSPECIFIED = 0;
+  NOT_MEMBER = 1;
+  PAUSED = 2;
+  BUSY = 3;
+  RATE_LIMITED = 4;
+  QUOTA_EXCEEDED = 5;
+  MODEL_NOT_SERVED = 6;
+  BAD_REQUEST = 7;
+  ENGINE_FAILED = 8;
+  INTERNAL = 9;
+  NOT_FOUND = 10;
+}
+
+message InferHead {
+  uint32 status = 1; // HTTP status from the engine
+  string content_type = 2;
+}
+
+message InferError {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+message InferDone {}
+
+// InferAccepted says that the serving node has given the request a slot
+// and is working on it (ADR 0012). It is sent when the slot is taken and
+// again every 20 seconds until the head. A requester that does not get
+// it in time tries the next member.
+message InferAccepted {}
+
+// InferFrame is one frame of the response.
+// Order: accepted+, head, data*, done|error.
+// An error frame may also arrive first, or instead of head.
+message InferFrame {
+  oneof kind {
+    InferHead head = 1;
+    bytes data = 2;
+    InferDone done = 3;
+    InferError error = 4;
+    InferAccepted accepted = 5;
+  }
+}
+
+// ---------- manifests and weights ----------
+
+message ManifestRequest {
+  string model_id = 1;
+  string group_id = 2;
+}
+
+message Signature {
+  string signer = 1; // peer ID of the publisher
+  bytes signature = 2;
+}
+
+message ManifestResponse {
+  ErrorCode error = 1;
+  bytes manifest = 2; // canonical JSON; its SHA-256 must equal model_id
+  repeated Signature signatures = 3;
+}
+
+message WeightsRequest {
+  string model_id = 1;
+  uint32 file_index = 2;
+  oneof what {
+    bool piece_table = 3; // request the list of piece hashes
+    uint32 piece = 4; // request one piece
+    bool have = 6; // ask which pieces of the file the peer holds
+  }
+  string group_id = 5;
+  // With piece: send the piece from this byte on. A downloader whose
+  // connection broke in the middle of a piece asks the same member for
+  // the rest. A node that does not know the field sends the whole piece;
+  // the downloader tells the two apart by piece_len.
+  uint32 offset = 7;
+}
+
+message WeightsResponse {
+  ErrorCode error = 1;
+  bytes piece_table = 2; // concatenated 32-byte SHA-256 piece hashes
+  uint32 piece_len = 3; // raw piece bytes follow this message on the stream (the piece from WeightsRequest.offset on)
+  // Answer to "have": either complete, or one bit per piece (bit i of the
+  // file is bit i%8, counted from the lowest, of byte i/8).
+  // Since 2026-12-27 the two fields above also come with a piece and with
+  // BUSY, so that a downloader need not ask for them again and again.
+  bool complete = 4;
+  bytes have = 5;
+  // With BUSY: how long the peer suggests to wait, in milliseconds. A
+  // hint; the downloader bounds it.
+  uint32 retry_ms = 6;
+}
+
+// ---------- messages between members ----------
+
+// Note is one text message written by a member: to the group's room (to is
+// empty) or to one member. Its author signs it, so a copy that arrives
+// through another member can be checked.
+message Note {
+  string group_id = 1;
+  bytes id = 2; // 16 random bytes
+  string from = 3; // peer ID of the author
+  string to = 4; // empty for the room, otherwise the receiver's peer ID
+  int64 sent_unix_ms = 5; // the author's clock; a claim
+  string text = 6;
+  NoteKind kind = 7;
+  // What a note of a kind other than text is about: a member ("<peer ID>
+  // <name>"), a model name, or the title of a shared chat. A claim of the
+  // author, like the text.
+  string about = 8;
+}
+
+// NoteKind says what a note is. Everything but NOTE_TEXT is written by the
+// author's program, in the room only (shared chats: also to one member).
+enum NoteKind {
+  NOTE_TEXT = 0;
+  // Group events. The first two count only from the group's owner.
+  NOTE_MEMBER_ADDED = 1;
+  NOTE_MEMBER_REMOVED = 2;
+  NOTE_MODEL_SHARED = 3; // the author lets the group use a model
+  NOTE_MODEL_UNSHARED = 4;
+  NOTE_SHARING_PAUSED = 5; // the author paused sharing with the group
+  NOTE_SHARING_RESUMED = 6;
+  // A question the author put to a model from the room, and the answer the
+  // author's computer received. The answer is the author's claim.
+  NOTE_QUESTION = 7;
+  NOTE_ANSWER = 8;
+  // One piece of a saved chat the author shares: what the author wrote,
+  // or what a model answered.
+  NOTE_CHAT_USER = 9;
+  NOTE_CHAT_MODEL = 10;
+}
+
+message SignedNote {
+  bytes note = 1; // serialized Note
+  bytes signature = 2; // the author's signature over domain || note
+}
+
+// NotePush carries notes to a member. A note for one member is only ever
+// sent by its author to that member.
+message NotePush {
+  repeated SignedNote notes = 1;
+  // Room notes the sender holds and does not send in full (ADR 0009).
+  repeated NoteOffer offers = 2;
+}
+
+message NoteOffer {
+  string group_id = 1;
+  repeated bytes ids = 2;
+}
+
+message NoteAck {
+  repeated bytes have = 1; // IDs the receiver now holds (or chose to drop for good)
+  ErrorCode error = 2;
+}
+
+// NoteSyncRequest asks a member for room notes the sender lacks.
+message NoteSyncRequest {
+  repeated bytes have = 1; // IDs of the room notes the sender holds
+  int64 since_unix_ms = 2; // nothing older than this is wanted
+  string group_id = 3; // the group whose room is meant
+  // A summary instead of the list (ADR 0009): the sender's notes sorted
+  // into buckets by SHA-256(salt, ID); prints holds, for each bucket, the
+  // number of notes (4 bytes) and the XOR of bytes 8 to 15 of those hashes.
+  bytes salt = 4; // 16 random bytes
+  uint32 buckets = 5; // a power of two
+  bytes prints = 6;
+  // With have, salt and buckets: have lists the sender's notes of exactly
+  // these buckets (one bit per bucket), and only those are answered.
+  bytes differ = 7;
+  // Exactly these notes are asked for; nothing else in the request counts.
+  repeated bytes want = 8;
+  // With the list (have), not with prints or want: only notes behind this
+  // place are answered. The room is answered in the order of time, then
+  // ID; the place is the last note of the answer before, whether the
+  // sender kept that note or not. It claims nothing: a note before the
+  // place is not counted as held. after_id is empty or a note ID; without
+  // it after_unix_ms is 0 and the answer starts at since_unix_ms.
+  int64 after_unix_ms = 9;
+  bytes after_id = 10;
+}
+
+message NoteSyncResponse {
+  repeated SignedNote notes = 1;
+  bool more = 2; // ask again for the rest
+  ErrorCode error = 3;
+  // Answer to a summary: compared is set, and differ has one bit for
+  // each bucket in which the two sides do not hold the same.
+  bool compared = 4;
+  bytes differ = 5;
+}
